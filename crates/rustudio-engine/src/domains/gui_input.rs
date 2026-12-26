@@ -96,6 +96,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetDeviceAcceleration", "UserInputService"),
     ("GetMouseButtonsPressed", "UserInputService"),
     ("GetUserCFrame", "UserInputService"),
+    ("GetUserCFrame", "VRService"),
+    ("GetUserCFrameEnabled", "VRService"),
+    ("RecenterUserHeadCFrame", "VRService"),
     ("RecenterUserHeadCFrame", "UserInputService"),
     ("SetNavigationGamepad", "UserInputService"),
     ("GetFocusedTextBox", "UserInputService"),
@@ -526,6 +529,13 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
 }
 
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
+    if class == "VRService" && key == "VRDeviceName" {
+        let name = if world(lua)?.side == Side::Client { crate::vr::device_name() } else { String::new() };
+        return Ok(Some(Value::String(lua.create_string(name)?)));
+    }
+    if matches!(class, "VRService" | "UserInputService") && key == "VREnabled" {
+        return Ok(Some(Value::Boolean(world(lua)?.side == Side::Client && crate::vr::enabled())));
+    }
     if let Some(s) = stored(class, key) {
         let v = world(lua)?.d().prop(r, key);
         return Ok(Some(match v {
@@ -831,6 +841,31 @@ fn input_object(lua: &Lua, fields: Table) -> mlua::Result<Value> {
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     path2d::install(lua)?;
     let g = lua.create_table()?;
+    g.set("vr_device_name", lua.create_function(|lua, ()| {
+        if world(lua).is_ok_and(|w| w.side == Side::Client) { Ok(crate::vr::device_name()) } else { Ok(String::new()) }
+    })?)?;
+    g.set("vr_enabled", lua.create_function(|lua, ()| {
+        Ok(world(lua).is_ok_and(|w| w.side == Side::Client) && crate::vr::enabled())
+    })?)?;
+    g.set("vr_pose", lua.create_function(|lua, name: String| {
+        use mlua::IntoLua;
+        let pose = if world(lua).is_ok_and(|w| w.side == Side::Client) {
+            crate::vr::pose(&name)
+        } else { None };
+        crate::ltypes::LCFrame(pose.unwrap_or(rustudio_core::math::Xform {
+            pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY,
+        })).into_lua(lua)
+    })?)?;
+    g.set("vr_pose_enabled", lua.create_function(|lua, name: String| {
+        Ok(world(lua).is_ok_and(|w| w.side == Side::Client) && crate::vr::pose(&name).is_some())
+    })?)?;
+    g.set("vr_recenter", lua.create_function(|lua, ()| {
+        if world(lua).is_ok_and(|w| w.side == Side::Client) { crate::vr::recenter(); }
+        Ok(())
+    })?)?;
+    let vr_step: Function = lua.load(include_str!("vr_step.luau"))
+        .set_name("=rustudio.vr_step").call(g.clone())?;
+    lua.set_named_registry_value("rs_vr_step", vr_step)?;
     g.set("require_serial_input", lua.create_function(|lua, ()| crate::runtime::actor_vm::require_serial(lua))?)?;
     // fire(inst, name, ...): queue an event the way the engine does.
     g.set(

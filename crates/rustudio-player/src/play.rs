@@ -10646,6 +10646,8 @@ impl Game {
                 .as_mut()
                 .map(|s| {
                     let mut frame = s.gamepads.poll(accepts_gamepad);
+                    #[cfg(windows)]
+                    s.gamepads.inject_openxr(&mut frame, accepts_gamepad);
                     let pad = std::mem::take(&mut s.pad_inputs);
                     if accepts_gamepad {
                         frame.inputs.extend(pad);

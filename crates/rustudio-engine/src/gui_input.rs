@@ -2075,6 +2075,11 @@ impl Gui {
 
     /// Draws every GUI in view and remembers what can be clicked.
     pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, mut inp: DrawIn<'_>) {
+        let vr_world = crate::vr::enabled();
+        if self.vr_world != vr_world {
+            self.vr_world = vr_world;
+            self.cache.clear();
+        }
         let _styled = super::enter_styled(inp.doc.id);
         if self.gpu_canvas_missing.swap(false, std::sync::atomic::Ordering::AcqRel) {
             ctx.request_repaint();
@@ -2732,7 +2737,7 @@ impl Gui {
             // tone-mapped with the scene, as Studio's); AlwaysOnTop ones and
             // ScreenGuis to egui over the view (Studio draws AlwaysOnTop
             // colours as they are: tools/fidelity gui-depth).
-            let world = !matches!(target, Target::Screen(_)) && !root.on_top;
+            let world = !matches!(target, Target::Screen(_)) && (!root.on_top || vr_world);
             let light_look = root.light_look;
             // A canvas point's reverse-Z depth (SurfaceGui: its world point;
             // BillboardGui: its anchor's).
@@ -7316,6 +7321,7 @@ impl Gui {
         };
         struct Entry {
             cam_dist: f32,
+            anchor: Vec3,
             center: Pos2,
             font_size: f32,
             name: String,
@@ -7394,15 +7400,18 @@ impl Gui {
             if !show_name && !show_hp {
                 continue;
             }
-            let clip = *view_proj * anchor.extend(1.0);
-            if clip.w <= 1e-4 {
-                continue;
-            }
-            let ndc = clip.truncate() / clip.w;
-            let center = Pos2::new(
-                rect.min.x + (ndc.x + 1.0) * 0.5 * rect.width(),
-                rect.min.y + (1.0 - ndc.y) * 0.5 * rect.height(),
-            );
+            let vr_world = crate::vr::enabled() && inp.playing;
+            let center = if vr_world {
+                // Lay out around zero. Each eye places the finished glyphs
+                // around the world anchor using its own orientation.
+                rect.center()
+            } else {
+                let clip = *view_proj * anchor.extend(1.0);
+                if clip.w <= 1e-4 { continue; }
+                let ndc = clip.truncate() / clip.w;
+                Pos2::new(rect.min.x + (ndc.x + 1.0) * 0.5 * rect.width(),
+                    rect.min.y + (1.0 - ndc.y) * 0.5 * rect.height())
+            };
             if center.x < rect.min.x - 320.0
                 || center.x > rect.max.x + 320.0
                 || center.y < rect.min.y - 120.0
@@ -7422,6 +7431,7 @@ impl Gui {
                 .unwrap_or([1.0, 1.0, 1.0]);
             entries.push(Entry {
                 cam_dist,
+                anchor,
                 center,
                 font_size,
                 name: if show_name { name } else { String::new() },
@@ -7444,8 +7454,10 @@ impl Gui {
         // Pass 1: lay out all nameplate galleys before reading the final font
         // atlas dimensions so an atlas resize during entry N doesn't leave
         // entries 0..N-1 tessellated with stale UVs.
+        let mut anchors = Vec::with_capacity(entries.len());
         let mut laid_out: Vec<Vec<Shape>> = Vec::with_capacity(entries.len());
         for e in entries {
+            anchors.push((e.anchor, e.cam_dist));
             let mut shapes: Vec<Shape> = Vec::new();
             if !e.name.is_empty() {
                 let c = e.name_color;
@@ -7520,14 +7532,36 @@ impl Gui {
         let atlas = ctx.fonts(|f| f.font_image_size());
         let mut local_tess = GuiTessellator::new(ppp_out, ctx.pixels_per_point(), atlas);
         let mut overlay_shapes: Vec<Shape> = Vec::new();
-        for shapes in laid_out {
+        let vr_world = crate::vr::enabled() && inp.playing;
+
+        for (shapes, (anchor, dist)) in laid_out.into_iter().zip(anchors) {
+            let depth = 1.0;
             for shape in shapes {
                 let mut mesh = Mesh::default();
                 local_tess.tessellate_shape(shape, &mut mesh);
                 if mesh.is_empty() {
                     continue;
                 }
-                overlay_shapes.push(Shape::Mesh(mesh.into()));
+                if vr_world {
+                    let vertices = mesh.vertices.iter().map(|v| rustudio_render::world_gui::GuiVertex {
+                        ndc: [
+                            (v.pos.x - rect.center().x) / rect.width().max(1.0) * 2.0,
+                            -(v.pos.y - rect.center().y) / rect.height().max(1.0) * 2.0,
+                        ],
+                        depth, uv: [v.uv.x, v.uv.y], color: v.color.to_array(),
+                        world: anchor.to_array(), dist,
+                        normal: (-inp.cam.forward()).to_array(), look: [0.0, 1.0],
+                    });
+                    let mut batch = rustudio_render::world_gui::GuiBatch::default();
+                    batch.texture = Some(mesh.texture_id);
+                    batch.always_on_top = true;
+                    batch.billboard_anchor = Some(anchor.to_array());
+                    batch.vertices.extend(vertices);
+                    batch.indices = mesh.indices;
+                    rustudio_render::world_gui::push_batch(&mut self.world_batches, &mut self.world_batch_pool, batch);
+                } else {
+                    overlay_shapes.push(Shape::Mesh(mesh.into()));
+                }
             }
         }
         overlay_shapes

@@ -384,10 +384,19 @@ methods["GuiService.ToggleFullscreen"] = function()
     end
 end
 -- VRService CoreScript members
+methods["VRService.GetUserCFrame"] = function(_, t)
+    if typeof(t) ~= "EnumItem" or t.EnumType ~= Enum.UserCFrame then error("Unable to cast value to token", 0) end
+    return G.vr_pose(t.Name)
+end
+methods["VRService.GetUserCFrameEnabled"] = function(_, t)
+    if typeof(t) ~= "EnumItem" or t.EnumType ~= Enum.UserCFrame then error("Unable to cast value to token", 0) end
+    return G.vr_pose_enabled(t.Name)
+end
+methods["VRService.RecenterUserHeadCFrame"] = function() G.vr_recenter() end
 methods["VRService.IsVRAppBuild"] = function() return false end
 methods["VRService.IsMaquettes"] = function() return false end
-get["VRService.VRDeviceAvailable"] = function() return false end
-get["VRService.VRDeviceName"] = function() return "" end
+get["VRService.VRDeviceAvailable"] = function() return G.vr_enabled() end
+get["VRService.VRDeviceName"] = function() return G.vr_device_name() end
 get["VRService.VRSessionState"] = function()
     local ok, v = pcall(function() return Enum.VRSessionState.Undefined end)
     return ok and v or nil

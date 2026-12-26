@@ -283,6 +283,7 @@ impl FxFrame {
 #[derive(Default, Clone)]
 pub struct GuiBatch {
     pub texture: Option<egui::TextureId>,
+    pub always_on_top: bool,
     /// Sampled repeating (beam and trail textures tile), else clamped.
     pub wrap: bool,
     pub vertices: Vec<GuiVertex>,
@@ -290,6 +291,8 @@ pub struct GuiBatch {
     /// A SurfaceGui's kept canvas meshes instead (`vertices` and `indices`
     /// empty): the GPU puts them where `SurfaceRun::place` says.
     pub surface: Option<SurfaceRun>,
+    /// World anchor for a camera-facing nameplate. Vertices store NDC offsets.
+    pub billboard_anchor: Option<[f32; 3]>,
 }
 
 impl GuiBatch {
@@ -297,6 +300,61 @@ impl GuiBatch {
     pub fn is_empty(&self) -> bool {
         self.indices.is_empty() && self.surface.as_ref().is_none_or(|s| s.meshes.iter().all(|m| m.indices.is_empty()))
     }
+}
+
+/// Reproject GUI geometry from the camera that laid it out into a stereo view.
+/// Surface meshes retain their canvas coordinates and are projected on the GPU.
+pub fn reproject_batches(
+    batches: &[GuiBatch], source: glam::Mat4, source_pos: glam::Vec3,
+    eye: glam::Mat4, eye_pos: glam::Vec3,
+) -> Vec<GuiBatch> {
+    let transform = eye.as_dmat4() * source.as_dmat4().inverse();
+    let mut result = batches.to_vec();
+    for batch in &mut result {
+        if let Some(anchor) = batch.billboard_anchor {
+            let clip = eye * glam::Vec3::from_array(anchor).extend(1.0);
+            let scale = glam::Vec2::new(
+                eye.row(0).truncate().length() / source.row(0).truncate().length().max(1e-6),
+                eye.row(1).truncate().length() / source.row(1).truncate().length().max(1e-6),
+            );
+            for v in &mut batch.vertices {
+                if clip.w > 1e-4 {
+                    let p = clip.truncate() / clip.w;
+                    let offset = glam::Vec2::from_array(v.ndc) * scale;
+                    v.ndc = (p.truncate() + offset).to_array();
+                    v.depth = 1.0;
+                } else {
+                    v.ndc = [2.0, 2.0];
+                    v.depth = 0.0;
+                }
+                v.dist = (glam::Vec3::from_array(anchor) - eye_pos).length();
+            }
+            continue;
+        }
+        if let Some(surface) = &mut batch.surface {
+            for clip in &mut surface.place.clip {
+                let p = transform * glam::DVec4::from_array(clip.map(f64::from));
+                *clip = p.as_vec4().to_array();
+                if batch.always_on_top { clip[2] = clip[3]; }
+            }
+            let shift = source_pos - eye_pos;
+            for (i, v) in shift.to_array().into_iter().enumerate() {
+                surface.place.rel[2][i] += v;
+            }
+        }
+        for v in &mut batch.vertices {
+            let p = transform * glam::DVec4::new(v.ndc[0] as f64, v.ndc[1] as f64, v.depth as f64, 1.0);
+            if p.w.abs() > 1e-8 {
+                v.ndc = [(p.x / p.w) as f32, (p.y / p.w) as f32];
+                v.depth = if batch.always_on_top { 1.0 } else { (p.z / p.w) as f32 };
+            } else {
+                v.depth = 0.0;
+                v.ndc = [2.0, 2.0];
+            }
+            v.dist = (glam::Vec3::from_array(v.world) - eye_pos).length();
+        }
+    }
+    result
 }
 
 /// One SurfaceGui's items with one texture, in drawing order: their egui
@@ -543,8 +601,10 @@ pub fn push_pooled(
     if batches.last().is_none_or(|b| b.texture != Some(texture) || b.wrap || b.surface.is_some()) {
         let mut b = pool.pop().unwrap_or_default();
         b.texture = Some(texture);
+        b.always_on_top = false;
         b.wrap = false;
         b.surface = None;
+        b.billboard_anchor = None;
         b.vertices.clear();
         b.indices.clear();
         batches.push(b);
@@ -572,7 +632,7 @@ pub fn push_batch(batches: &mut Vec<GuiBatch>, pool: &mut Vec<GuiBatch>, batch: 
     }
     if let Some(last) = batches
         .last_mut()
-        .filter(|b| b.texture == Some(texture) && b.wrap == batch.wrap && b.surface.is_none())
+        .filter(|b| b.texture == Some(texture) && b.wrap == batch.wrap && b.surface.is_none() && b.always_on_top == batch.always_on_top && b.billboard_anchor == batch.billboard_anchor)
     {
         let base = last.vertices.len() as u32;
         last.vertices.extend_from_slice(&batch.vertices);
