@@ -3922,9 +3922,7 @@ impl Editor {
             }
         });
         match fired_global {
-            // Shift+F5 ends play immediately so the Studio viewport does not
-            // remain stuck in a half-stopped play session.
-            Some("stop") => self.stop_play(),
+            Some("stop") => self.request_stop(),
             Some("test") => self.start_run(crate::studio_ui::RunType::Test),
             Some("server_clients") => self.start_run(crate::studio_ui::RunType::ServerClients),
             Some("run") => self.start_run(crate::studio_ui::RunType::Run),

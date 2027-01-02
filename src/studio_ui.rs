@@ -478,7 +478,7 @@ pub const FILE: &[M] = &[
     I("Avatar Settings", "", "avatar_settings"),
     I("Open Configs", "", "open_configs"),
     S,
-    I("Studio Settings", "Alt+S", "studio_settings"),
+    I("Studio Settings", "", "studio_settings"),
     I("Import Studio Settings…", "", "import_studio_settings"),
     I("Beta Features", "", "beta_features"),
     I("Customize Shortcuts", "", "customize_shortcuts"),
