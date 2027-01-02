@@ -175,7 +175,7 @@ fn upload_fallback(data: &[u8], row: u32, bgra: bool, size: [u32; 2], destinatio
 }
 
 struct Eye { chain: xr::Swapchain<xr::OpenGL>, images: Vec<u32>, size: [u32; 2] }
-pub struct VrSession {
+struct XrHandles {
     instance: xr::Instance,
     session: xr::Session<xr::OpenGL>,
     waiter: xr::FrameWaiter,
@@ -190,6 +190,9 @@ pub struct VrSession {
     aims: [xr::Space; 2],
     hand_paths: [xr::Path; 2],
     eyes: Vec<Eye>,
+}
+pub struct VrSession {
+    handles: Option<XrHandles>,
     blend: xr::EnvironmentBlendMode,
     running: bool,
     upload: Option<Option<GlUpload>>,
@@ -332,27 +335,36 @@ impl VrSession {
             .map_err(map)?.first().ok_or("No OpenXR blend mode")?;
         drop(_current);
         rustudio_engine::vr::set_device_name(device_name);
-        Ok(Self { instance, session, waiter, stream, space, eyes, blend, actions, grip, aim, hands, aims, hand_paths, buttons, stick,
-            running: false, upload: None, state: xr::SessionState::IDLE, _gl: gl })
+        Ok(Self {
+            handles: Some(XrHandles {
+                instance, session, waiter, stream, space, eyes, actions, grip, aim, hands, aims, hand_paths, buttons, stick,
+            }),
+            blend,
+            running: false,
+            upload: None,
+            state: xr::SessionState::IDLE,
+            _gl: gl,
+        })
     }
     /// Poll lifecycle events and submit one stereo frame. Returning false means
     /// the runtime has requested exit or loss recovery.
-    pub fn frame(&mut self, mut render: impl FnMut(usize, xr::View, &[xr::View], [u32; 2]) -> Result<crate::game_view::XrReadback, String>) -> Result<bool, String> {
+    pub(crate) fn frame(&mut self, mut render: impl FnMut(usize, xr::View, &[xr::View], [u32; 2]) -> Result<crate::game_view::XrReadback, String>) -> Result<bool, String> {
         let _current = Current::bind(&self._gl)?;
+        let h = self.handles.as_mut().ok_or("OpenXR session already shut down")?;
         let map = |e: xr::sys::Result| format!("OpenXR: {e:?}");
         let mut buffer = xr::EventDataBuffer::new();
-        while let Some(event) = self.instance.poll_event(&mut buffer).map_err(map)? {
+        while let Some(event) = h.instance.poll_event(&mut buffer).map_err(map)? {
             match event {
                 xr::Event::SessionStateChanged(e) => {
                     self.state = e.state();
                     match self.state {
                         xr::SessionState::READY => {
-                            self.session.begin(xr::ViewConfigurationType::PRIMARY_STEREO).map_err(map)?;
+                            h.session.begin(xr::ViewConfigurationType::PRIMARY_STEREO).map_err(map)?;
                             self.running = true;
                         }
                         xr::SessionState::STOPPING => {
                             self.running = false;
-                            self.session.end().map_err(map)?;
+                            h.session.end().map_err(map)?;
                         }
                         xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => return Ok(false),
                         _ => {}
@@ -363,17 +375,17 @@ impl VrSession {
             }
         }
         if !self.running { return Ok(true); }
-        let state = self.waiter.wait().map_err(map)?;
-        self.stream.begin().map_err(map)?;
+        let state = h.waiter.wait().map_err(map)?;
+        h.stream.begin().map_err(map)?;
         let time = state.predicted_display_time;
         if !state.should_render {
-            self.stream.end(time, self.blend, &[]).map_err(map)?;
+            h.stream.end(time, self.blend, &[]).map_err(map)?;
             return Ok(true);
         }
         let result = (|| -> Result<Vec<xr::View>, String> {
-            let (flags, views) = self.session.locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, time, &self.space).map_err(map)?;
+            let (flags, views) = h.session.locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, time, &h.space).map_err(map)?;
             if !flags.contains(xr::ViewStateFlags::POSITION_VALID | xr::ViewStateFlags::ORIENTATION_VALID)
-                || views.len() != self.eyes.len() { return Ok(Vec::new()); }
+                || views.len() != h.eyes.len() { return Ok(Vec::new()); }
             let pose = |p: xr::Posef| {
                 let q = glam::Quat::from_xyzw(p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w).normalize();
                 rustudio_core::math::Xform {
@@ -390,7 +402,7 @@ impl VrSession {
             let mut aims = [None; 2];
             rustudio_engine::vr::publish(poses);
             rustudio_engine::vr::publish_controls(rustudio_engine::vr::Controls::default());
-            if self.session.sync_actions(&[(&self.actions).into()]).is_ok() {
+            if h.session.sync_actions(&[(&h.actions).into()]).is_ok() {
                 let mut controls = rustudio_engine::vr::Controls::default();
                 // A/B/X/Y, L1/L2/R1/R2 and stick clicks.
                 for (action, hand, bit) in [
@@ -398,27 +410,27 @@ impl VrSession {
                     (2, 0, 4), (3, 0, 5), (2, 1, 6), (3, 1, 7),
                     (4, 0, 8), (4, 1, 9),
                 ] {
-                    if self.buttons[action].state(&self.session, self.hand_paths[hand])
+                    if h.buttons[action].state(&h.session, h.hand_paths[hand])
                         .is_ok_and(|s| s.is_active && s.current_state) {
                         controls.buttons |= 1 << bit;
                     }
                 }
                 for i in 0..2 {
-                    if self.aim.is_active(&self.session, self.hand_paths[i]).unwrap_or(false) {
-                        if let Ok(location) = self.aims[i].locate(&self.space, time) {
+                    if h.aim.is_active(&h.session, h.hand_paths[i]).unwrap_or(false) {
+                        if let Ok(location) = h.aims[i].locate(&h.space, time) {
                             if location.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID) {
                                 aims[i] = Some(pose(location.pose));
                             }
                         }
                     }
-                    if let Ok(s) = self.stick.state(&self.session, self.hand_paths[i]) {
+                    if let Ok(s) = h.stick.state(&h.session, h.hand_paths[i]) {
                         if s.is_active { controls.sticks[i] = glam::Vec2::new(s.current_state.x, s.current_state.y); }
                     }
                 }
                 rustudio_engine::vr::publish_controls(controls);
                 for i in 0..2 {
-                    if self.grip.is_active(&self.session, self.hand_paths[i]).unwrap_or(false) {
-                        if let Ok(location) = self.hands[i].locate(&self.space, time) {
+                    if h.grip.is_active(&h.session, h.hand_paths[i]).unwrap_or(false) {
+                        if let Ok(location) = h.hands[i].locate(&h.space, time) {
                             if location.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID) {
                                 poses[i + 1] = Some(pose(location.pose));
                             }
@@ -431,48 +443,75 @@ impl VrSession {
 
             let mut readbacks = Vec::with_capacity(views.len());
             for (i, view) in views.iter().enumerate() {
-                readbacks.push(render(i, *view, &views, self.eyes[i].size)?);
+                readbacks.push(render(i, *view, &views, h.eyes[i].size)?);
             }
             if let Some(first) = readbacks.first() { first.wait()?; }
             for (i, readback) in readbacks.into_iter().enumerate() {
-                let eye = &mut self.eyes[i];
+                let eye = &mut h.eyes[i];
                 let index = eye.chain.acquire_image().map_err(map)? as usize;
-                eye.chain.wait_image(xr::Duration::INFINITE).map_err(map)?;
-                let _upload_context = Current::bind(&self._gl)?;
-                let destination = eye.images[index];
-                if self.upload.is_none() { self.upload = Some(GlUpload::new()); }
-                let upload = self.upload.as_mut().unwrap();
-                readback.with_mapped(|data, row, bgra, size| {
-                    let fast = upload.as_mut().is_some_and(|u| u.upload(data, row, bgra, size, destination));
-                    if !fast { upload_fallback(data, row, bgra, size, destination); }
-                    Ok(())
-                })?;
-                let error = unsafe { glGetError() };
-                eye.chain.release_image().map_err(map)?;
+                // Always release the acquired swapchain image, even if wait/bind/upload fails.
+                let upload_res: Result<u32, String> = (|| {
+                    eye.chain.wait_image(xr::Duration::INFINITE).map_err(map)?;
+                    let _upload_context = Current::bind(&self._gl)?;
+                    // Drain any prior unrelated GL error before uploading.
+                    while unsafe { glGetError() } != 0 {}
+                    let destination = eye.images[index];
+                    if self.upload.is_none() { self.upload = Some(GlUpload::new()); }
+                    let upload = self.upload.as_mut().unwrap();
+                    readback.with_mapped(|data, row, bgra, size| {
+                        let fast = upload.as_mut().is_some_and(|u| u.upload(data, row, bgra, size, destination));
+                        if !fast { upload_fallback(data, row, bgra, size, destination); }
+                        Ok(())
+                    })?;
+                    Ok(unsafe { glGetError() })
+                })();
+                let release_res = eye.chain.release_image().map_err(map);
+                let error = upload_res?;
+                release_res?;
                 if error != 0 { return Err(format!("OpenGL upload failed: {error:#x}")); }
             }
             Ok(views)
         })();
         match result {
-            Ok(views) if views.len() == self.eyes.len() => {
-                let layers: Vec<_> = views.iter().zip(&self.eyes).map(|(view, eye)|
+            Ok(views) if views.len() == h.eyes.len() => {
+                let layers: Vec<_> = views.iter().zip(&h.eyes).map(|(view, eye)|
                     xr::CompositionLayerProjectionView::new().pose(view.pose).fov(view.fov)
                         .sub_image(xr::SwapchainSubImage::new().swapchain(&eye.chain).image_array_index(0)
                             .image_rect(xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 },
                                 extent: xr::Extent2Di { width: eye.size[0] as i32, height: eye.size[1] as i32 } }))).collect();
-                self.stream.end(time, self.blend, &[&xr::CompositionLayerProjection::new().space(&self.space).views(&layers)]).map_err(map)?;
+                h.stream.end(time, self.blend, &[&xr::CompositionLayerProjection::new().space(&h.space).views(&layers)]).map_err(map)?;
                 Ok(true)
             }
-            Ok(_) => { self.stream.end(time, self.blend, &[]).map_err(map)?; Ok(true) }
-            Err(e) => { let _ = self.stream.end(time, self.blend, &[]); Err(e) }
+            Ok(_) => { h.stream.end(time, self.blend, &[]).map_err(map)?; Ok(true) }
+            Err(e) => { let _ = h.stream.end(time, self.blend, &[]); Err(e) }
         }
     }
 }
 
 impl Drop for VrSession {
     fn drop(&mut self) {
-        if let Ok(_current) = Current::bind(&self._gl) {
-            if let Some(Some(upload)) = self.upload.take() { upload.destroy(); }
+        // Keep the WGL context current while destroying GL upload objects,
+        // ending an active session, and releasing OpenXR swapchains/session.
+        let _current = Current::bind(&self._gl).ok();
+        if let Some(Some(upload)) = self.upload.take() { upload.destroy(); }
+        if let Some(h) = self.handles.take() {
+            if self.running {
+                let _ = h.session.end();
+                self.running = false;
+            }
+            drop(h.eyes);
+            drop(h.aims);
+            drop(h.hands);
+            drop(h.space);
+            drop(h.stick);
+            drop(h.buttons);
+            drop(h.aim);
+            drop(h.grip);
+            drop(h.actions);
+            drop(h.stream);
+            drop(h.waiter);
+            drop(h.session);
+            drop(h.instance);
         }
     }
 }
@@ -485,7 +524,7 @@ thread_local! {
     static UI: std::cell::RefCell<Option<(egui::Rect, Vec<egui::ClippedPrimitive>)>> = const { std::cell::RefCell::new(None) };
     static UI_CONTEXT: std::cell::RefCell<Option<egui::Context>> = const { std::cell::RefCell::new(None) };
     static BAR_UI: std::cell::RefCell<Option<(egui::Rect, Vec<egui::ClippedPrimitive>)>> = const { std::cell::RefCell::new(None) };
-    static COMPOSITES: std::cell::RefCell<[Option<(wgpu::Texture, [u32; 2], wgpu::TextureFormat, Option<egui::TextureId>)>; 2]>
+    static COMPOSITES: std::cell::RefCell<[Option<(wgpu::Texture, [u32; 2], wgpu::TextureFormat)>; 2]>
         = const { std::cell::RefCell::new([None, None]) };
     static READBACKS: std::cell::RefCell<[Option<wgpu::Buffer>; 2]> = const { std::cell::RefCell::new([None, None]) };
     static POINTER: std::cell::Cell<Option<(glam::Vec2, bool)>> = const { std::cell::Cell::new(None) };
@@ -578,6 +617,34 @@ pub fn font_update() -> (u64, Option<[u32; 4]>) {
     UI_CONTEXT.with(|c| c.borrow().as_ref().map_or((0, None), |ctx| ctx.font_texture_update()))
 }
 
+fn project_panel_point(proj: glam::Mat4, rect: egui::Rect, size: [u32; 2], p: egui::Pos2) -> Option<egui::Pos2> {
+    let x = (p.x - rect.left()) / rect.width() * 2.0 - 1.0;
+    let y = 1.0 - (p.y - rect.top()) / rect.height() * 2.0;
+    let q = proj * glam::Vec4::new(x, y, 0.0, 1.0);
+    if !q.is_finite() || q.w <= 1e-4 {
+        return None;
+    }
+    Some(egui::pos2(
+        (q.x / q.w * 0.5 + 0.5) * size[0] as f32,
+        (0.5 - q.y / q.w * 0.5) * size[1] as f32,
+    ))
+}
+
+fn project_clip_rect(proj: glam::Mat4, rect: egui::Rect, clip: egui::Rect, size: [u32; 2], screen_rect: egui::Rect) -> Option<egui::Rect> {
+    let corners = [
+        clip.left_top(),
+        clip.right_top(),
+        clip.left_bottom(),
+        clip.right_bottom(),
+    ];
+    let mut out = egui::Rect::NOTHING;
+    for c in corners {
+        out.extend_with(project_panel_point(proj, rect, size, c)?);
+    }
+    let out = out.intersect(screen_rect);
+    out.is_positive().then_some(out)
+}
+
 pub fn composite_ui(rs: &egui_wgpu::RenderState, eye: usize, size: [u32; 2], image: egui::TextureId, ui_projection: glam::Mat4, bar_projection: glam::Mat4, lasers: [Option<[glam::Vec2; 2]>; 2]) -> Option<(wgpu::Texture, egui::TextureId)> {
     UI.with(|ui| {
         let ui = ui.borrow();
@@ -587,41 +654,42 @@ pub fn composite_ui(rs: &egui_wgpu::RenderState, eye: usize, size: [u32; 2], ima
         let mut mesh = egui::epaint::Mesh::with_texture(image);
         mesh.add_rect_with_uv(screen_rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
         let mut jobs = vec![egui::ClippedPrimitive { clip_rect: screen_rect, primitive: egui::epaint::Primitive::Mesh(mesh) }];
-        let map = |p: egui::Pos2| {
-            let x = (p.x - rect.left()) / rect.width() * 2.0 - 1.0;
-            let y = 1.0 - (p.y - rect.top()) / rect.height() * 2.0;
-            let q = ui_projection * glam::Vec4::new(x, y, 0.0, 1.0);
-            egui::pos2((q.x / q.w * 0.5 + 0.5) * size[0] as f32,
-                (0.5 - q.y / q.w * 0.5) * size[1] as f32)
-        };
         for mut job in overlay.iter().cloned() {
-            let a = map(job.clip_rect.min);
-            let b = map(job.clip_rect.max);
-            job.clip_rect = egui::Rect::from_two_pos(a, b).intersect(screen_rect);
-            if !job.clip_rect.is_positive() { continue; }
+            let Some(clip) = project_clip_rect(ui_projection, *rect, job.clip_rect, size, screen_rect) else { continue };
+            job.clip_rect = clip;
             if let egui::epaint::Primitive::Mesh(ref mut m) = job.primitive {
-                for v in &mut m.vertices { v.pos = map(v.pos); }
-                jobs.push(job);
+                let mut valid = true;
+                for v in &mut m.vertices {
+                    if let Some(pos) = project_panel_point(ui_projection, *rect, size, v.pos) {
+                        v.pos = pos;
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid { jobs.push(job); }
             }
         }
         BAR_UI.with(|bar| {
             let bar = bar.borrow();
             let Some((bounds, shapes)) = bar.as_ref() else { return };
-            let map_bar = |p: egui::Pos2| {
-                let x = (p.x - bounds.left()) / bounds.width() * 2.0 - 1.0;
-                let y = 1.0 - (p.y - bounds.top()) / bounds.height() * 2.0;
-                let q = bar_projection * glam::Vec4::new(x, y, 0.0, 1.0);
-                egui::pos2((q.x / q.w * 0.5 + 0.5) * size[0] as f32,
-                    (0.5 - q.y / q.w * 0.5) * size[1] as f32)
-            };
+            if bounds.width() <= 0.0 || bounds.height() <= 0.0 { return; }
             for mut job in shapes.iter().cloned() {
                 let clip = job.clip_rect.intersect(*bounds);
                 if !clip.is_positive() { continue; }
-                job.clip_rect = egui::Rect::from_two_pos(map_bar(clip.min), map_bar(clip.max)).intersect(screen_rect);
-                if !job.clip_rect.is_positive() { continue; }
+                let Some(projected_clip) = project_clip_rect(bar_projection, *bounds, clip, size, screen_rect) else { continue };
+                job.clip_rect = projected_clip;
                 if let egui::epaint::Primitive::Mesh(ref mut m) = job.primitive {
-                    for v in &mut m.vertices { v.pos = map_bar(v.pos); }
-                    jobs.push(job);
+                    let mut valid = true;
+                    for v in &mut m.vertices {
+                        if let Some(pos) = project_panel_point(bar_projection, *bounds, size, v.pos) {
+                            v.pos = pos;
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid { jobs.push(job); }
                 }
             }
         });
@@ -646,38 +714,36 @@ pub fn composite_ui(rs: &egui_wgpu::RenderState, eye: usize, size: [u32; 2], ima
             let center = if POINTER_BAR.with(|p| p.get()) {
                 BAR_UI.with(|b| {
                     let b = b.borrow();
-                    let Some((bounds, _)) = b.as_ref() else { return map(point) };
-                    let q = bar_projection * glam::Vec4::new(
-                        (point.x - bounds.left()) / bounds.width() * 2.0 - 1.0,
-                        1.0 - (point.y - bounds.top()) / bounds.height() * 2.0, 0.0, 1.0);
-                    egui::pos2((q.x / q.w * 0.5 + 0.5) * size[0] as f32,
-                        (0.5 - q.y / q.w * 0.5) * size[1] as f32)
+                    let Some((bounds, _)) = b.as_ref() else { return project_panel_point(ui_projection, *rect, size, point) };
+                    if bounds.width() <= 0.0 || bounds.height() <= 0.0 { return None; }
+                    project_panel_point(bar_projection, *bounds, size, point)
                 })
-            } else { map(point) };
-            let mut cursor = egui::epaint::Mesh::default();
-            for (radius, color) in [(7.0, egui::Color32::BLACK), (5.0, egui::Color32::WHITE)] {
-                let base = cursor.vertices.len() as u32;
-                cursor.colored_vertex(center, color);
-                for i in 0..16 {
-                    let a = i as f32 * std::f32::consts::TAU / 16.0;
-                    cursor.colored_vertex(center + egui::vec2(a.cos(), a.sin()) * radius, color);
+            } else { project_panel_point(ui_projection, *rect, size, point) };
+            if let Some(center) = center {
+                let mut cursor = egui::epaint::Mesh::default();
+                for (radius, color) in [(7.0, egui::Color32::BLACK), (5.0, egui::Color32::WHITE)] {
+                    let base = cursor.vertices.len() as u32;
+                    cursor.colored_vertex(center, color);
+                    for i in 0..16 {
+                        let a = i as f32 * std::f32::consts::TAU / 16.0;
+                        cursor.colored_vertex(center + egui::vec2(a.cos(), a.sin()) * radius, color);
+                    }
+                    for i in 0..16 { cursor.add_triangle(base, base + 1 + i, base + 1 + (i + 1) % 16); }
                 }
-                for i in 0..16 { cursor.add_triangle(base, base + 1 + i, base + 1 + (i + 1) % 16); }
+                jobs.push(egui::ClippedPrimitive { clip_rect: screen_rect, primitive: egui::epaint::Primitive::Mesh(cursor) });
             }
-            jobs.push(egui::ClippedPrimitive { clip_rect: screen_rect, primitive: egui::epaint::Primitive::Mesh(cursor) });
         }
         COMPOSITES.with(|slots| {
             let mut slots = slots.borrow_mut();
-            let recreated = slots[eye].as_ref().is_none_or(|(_, s, f, _)| *s != size || *f != rs.target_format);
+            let recreated = slots[eye].as_ref().is_none_or(|(_, s, f)| *s != size || *f != rs.target_format);
             if recreated {
-                let id = slots[eye].as_ref().and_then(|s| s.3);
                 slots[eye] = Some((rs.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("OpenXR interface composite"),
                     size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
                     mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
                     format: rs.target_format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
-                }), size, rs.target_format, id));
+                }), size, rs.target_format));
             }
             let texture = slots[eye].as_ref()?.0.clone();
             let view = texture.create_view(&Default::default());
@@ -741,7 +807,7 @@ struct Panel {
     anchor: rustudio_core::math::Xform,
     origin: rustudio_core::math::Xform,
     half_size: glam::Vec2,
-    updated: std::time::Instant,
+    updated: rustudio_core::time::Instant,
 }
 
 fn update_pointer(panel: Panel, bar: Panel) {
@@ -792,14 +858,32 @@ pub fn pointer_event(rect: egui::Rect) -> Option<(u32, u8, egui::Pos2)> {
         Some((u32::MAX - 1, phase, egui::pos2(rect.left() + uv.x * rect.width(), rect.top() + uv.y * rect.height())))
     }))
 }
-pub fn stop() {
+fn xr_enabled_by_env_value(val: Option<&std::ffi::OsStr>) -> bool {
+    let Some(v) = val else { return false };
+    let s = v.to_string_lossy();
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("0")
+        && !trimmed.eq_ignore_ascii_case("false")
+        && !trimmed.eq_ignore_ascii_case("no")
+        && !trimmed.eq_ignore_ascii_case("off")
+}
+
+fn xr_enabled_by_env() -> bool {
+    xr_enabled_by_env_value(std::env::var_os("RUSTUDIO_ENABLE_OPENXR").as_deref())
+}
+
+pub fn stop(rs: Option<&egui_wgpu::RenderState>) {
     rustudio_engine::vr::clear();
     SESSION.with(|s| { s.borrow_mut().take(); });
     UI.with(|ui| { ui.borrow_mut().take(); });
     BAR_UI.with(|ui| { ui.borrow_mut().take(); });
     UI_CONTEXT.with(|c| { c.borrow_mut().take(); });
     COMPOSITES.with(|slots| { *slots.borrow_mut() = [None, None]; });
-    DESKTOP_COPY.with(|copy| { copy.borrow_mut().take(); });
+    let old_copy = DESKTOP_COPY.with(|copy| copy.borrow_mut().take());
+    if let (Some(rs), Some((_, _, _, id))) = (rs, old_copy) {
+        rs.renderer.write().free_texture(&id);
+    }
     READBACKS.with(|slots| { *slots.borrow_mut() = [None, None]; });
     POINTER.with(|p| p.set(None));
     POINTER_BAR.with(|p| p.set(false));
@@ -812,7 +896,7 @@ pub fn present(game: &mut crate::game::Game, client: Option<usize>) -> Option<(e
     MIRROR_READY.with(|r| r.set(false));
     MIRROR_VIEW.with(|v| { v.borrow_mut().take(); });
     if game.render_state.is_none() || game.renderer.is_none() { return None; }
-    if FAILED.with(|f| f.get()) || std::env::var_os("RUSTUDIO_DISABLE_OPENXR").is_some() { return None; }
+    if FAILED.with(|f| f.get()) || !xr_enabled_by_env() { return None; }
     SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
@@ -863,7 +947,7 @@ pub fn present(game: &mut crate::game::Game, client: Option<usize>) -> Option<(e
             let half_h = views.iter().map(|v| (v.fov.angle_up.tan() - v.fov.angle_down.tan()) * 0.5).sum::<f32>() * 0.5;
             let distance = 2.0 / 0.3;
             if panel.as_ref().is_none_or(|p| p.origin.pos != origin.pos || p.origin.rot != origin.rot) {
-                *panel = Some(Panel { anchor: head, origin, half_size: glam::Vec2::ONE, updated: std::time::Instant::now() });
+                *panel = Some(Panel { anchor: head, origin, half_size: glam::Vec2::ONE, updated: rustudio_core::time::Instant::now() });
             }
             // Update after the UI is first laid out and whenever the window resizes.
             let aspect = UI.with(|ui| ui.borrow().as_ref().map(|(r, _)| r.width() / r.height().max(1.0)))
@@ -874,11 +958,11 @@ pub fn present(game: &mut crate::game::Game, client: Option<usize>) -> Option<(e
             let p = panel.as_mut().unwrap();
             p.half_size = glam::Vec2::new(h * aspect, h);
             if bar.as_ref().is_none_or(|b| b.origin.pos != origin.pos || b.origin.rot != origin.rot) {
-                *bar = Some(Panel { anchor: head, origin, half_size: glam::Vec2::ONE, updated: std::time::Instant::now() });
+                *bar = Some(Panel { anchor: head, origin, half_size: glam::Vec2::ONE, updated: rustudio_core::time::Instant::now() });
             }
             let b = bar.as_mut().unwrap();
             if eye == 0 {
-                let now = std::time::Instant::now();
+                let now = rustudio_core::time::Instant::now();
                 let dt = now.duration_since(b.updated).as_secs_f32().min(0.1);
                 b.updated = now;
                 let follow = 1.0 - (-dt / rustudio_core::mech::XR_PANEL_FOLLOW_SECONDS).exp();
@@ -934,4 +1018,41 @@ pub fn present(game: &mut crate::game::Game, client: Option<usize>) -> Option<(e
             Err(e) => { rustudio_engine::vr::clear(); eprintln!("OpenXR frame: {e}"); slot.take(); FAILED.with(|f| f.set(true)); None }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn openxr_is_opt_in_by_env() {
+        assert!(!xr_enabled_by_env_value(None));
+        assert!(!xr_enabled_by_env_value(Some(OsStr::new(""))));
+        assert!(!xr_enabled_by_env_value(Some(OsStr::new("0"))));
+        assert!(!xr_enabled_by_env_value(Some(OsStr::new("false"))));
+        assert!(!xr_enabled_by_env_value(Some(OsStr::new("OFF"))));
+        assert!(!xr_enabled_by_env_value(Some(OsStr::new("no"))));
+        assert!(xr_enabled_by_env_value(Some(OsStr::new("1"))));
+        assert!(xr_enabled_by_env_value(Some(OsStr::new("true"))));
+    }
+
+    #[test]
+    fn project_panel_point_culls_points_behind_eye() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let size = [200, 200];
+        let in_front = glam::Mat4::IDENTITY;
+        let p = project_panel_point(in_front, rect, size, egui::pos2(50.0, 50.0)).unwrap();
+        assert!((p.x - 100.0).abs() < 1e-4 && (p.y - 100.0).abs() < 1e-4);
+
+        let behind = glam::Mat4::from_cols_array(&[
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, -1.0,
+        ]);
+        assert!(project_panel_point(behind, rect, size, egui::pos2(50.0, 50.0)).is_none());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 200.0));
+        assert!(project_clip_rect(behind, rect, rect, size, screen).is_none());
+    }
 }

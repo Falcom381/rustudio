@@ -801,6 +801,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
+
+[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1900,6 +1906,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "gilrs"
 version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2411,6 +2427,8 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
  "moxcms",
  "num-traits",
  "png",
@@ -3612,6 +3630,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
+name = "opus-pure"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2da4787754eb8715b77c17af519b5de1e1c37d8fdb009c5aac8ae4c14da8fa79"
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4651,7 +4675,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "android-activity",
  "arboard",
@@ -4721,7 +4745,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-account"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "base64 0.23.1",
  "dirs",
@@ -4742,7 +4766,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-addons"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "flate2",
  "rustudio-core",
@@ -4753,7 +4777,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-android"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "android-activity",
  "log",
@@ -4763,7 +4787,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-core"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "android_log-sys",
  "blake3",
@@ -4793,6 +4817,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+ "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -4803,11 +4828,13 @@ dependencies = [
 
 [[package]]
 name = "rustudio-engine"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
+ "base64 0.23.1",
  "blake2",
  "blake3",
  "chrono",
+ "cpal",
  "egui",
  "egui-wgpu",
  "egui_dock",
@@ -4818,6 +4845,7 @@ dependencies = [
  "libc",
  "md-5",
  "mlua",
+ "opus-pure",
  "rapier3d",
  "rbx_binary",
  "rbx_dom_weak",
@@ -4846,7 +4874,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-fonts"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "epaint",
  "proc-macro2",
@@ -4856,7 +4884,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-ios"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "log",
  "rustudio",
@@ -4865,7 +4893,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-luau-analysis"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "cc",
  "mlua",
@@ -4873,7 +4901,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-net"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -4907,6 +4935,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -4917,7 +4946,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-physics"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "flate2",
  "glam 0.30.10",
@@ -4932,9 +4961,8 @@ dependencies = [
 
 [[package]]
 name = "rustudio-player"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
- "android-activity",
  "bytemuck",
  "chrono",
  "eframe",
@@ -4968,13 +4996,12 @@ dependencies = [
  "tokio",
  "wasm-bindgen-futures",
  "windows-sys 0.61.2",
- "winit",
  "zstd",
 ]
 
 [[package]]
 name = "rustudio-profiler-ui"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "eframe",
  "egui",
@@ -4990,7 +5017,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-render"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -5013,14 +5040,14 @@ dependencies = [
 
 [[package]]
 name = "rustudio-reshade-fx"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "naga",
 ]
 
 [[package]]
 name = "rustudio-web"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "console_error_panic_hook",
  "eframe",

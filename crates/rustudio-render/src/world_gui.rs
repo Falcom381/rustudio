@@ -304,9 +304,12 @@ impl GuiBatch {
 
 /// Reproject GUI geometry from the camera that laid it out into a stereo view.
 /// Surface meshes retain their canvas coordinates and are projected on the GPU.
+/// `eye_proj_scale` carries the pure horizontal/vertical projection scale
+/// `(projection.x_axis.x, projection.y_axis.y)` so asymmetric stereo frustum
+/// shift `(r+l)/(r-l)` does not inflate camera-facing billboard widths.
 pub fn reproject_batches(
     batches: &[GuiBatch], source: glam::Mat4, source_pos: glam::Vec3,
-    eye: glam::Mat4, eye_pos: glam::Vec3,
+    eye: glam::Mat4, eye_proj_scale: glam::Vec2, eye_pos: glam::Vec3,
 ) -> Vec<GuiBatch> {
     let transform = eye.as_dmat4() * source.as_dmat4().inverse();
     let mut result = batches.to_vec();
@@ -314,8 +317,8 @@ pub fn reproject_batches(
         if let Some(anchor) = batch.billboard_anchor {
             let clip = eye * glam::Vec3::from_array(anchor).extend(1.0);
             let scale = glam::Vec2::new(
-                eye.row(0).truncate().length() / source.row(0).truncate().length().max(1e-6),
-                eye.row(1).truncate().length() / source.row(1).truncate().length().max(1e-6),
+                eye_proj_scale.x / source.row(0).truncate().length().max(1e-6),
+                eye_proj_scale.y / source.row(1).truncate().length().max(1e-6),
             );
             for v in &mut batch.vertices {
                 if clip.w > 1e-4 {
@@ -401,14 +404,33 @@ struct SurfaceVertex {
 /// Appends one of a SurfaceGui's kept meshes, starting a new batch when the
 /// texture or the GUI changes (so later items stay over earlier ones).
 pub fn push_surface(batches: &mut Vec<GuiBatch>, root: rbx_dom_weak::types::Ref, place: SurfacePlace, mesh: std::sync::Arc<egui::epaint::Mesh>) {
+    push_surface_with_top(batches, root, place, mesh, false);
+}
+
+pub fn push_surface_with_top(
+    batches: &mut Vec<GuiBatch>,
+    root: rbx_dom_weak::types::Ref,
+    place: SurfacePlace,
+    mesh: std::sync::Arc<egui::epaint::Mesh>,
+    always_on_top: bool,
+) {
     let texture = mesh.texture_id;
-    if let Some(run) = batches.last_mut().filter(|b| b.texture == Some(texture) && !b.wrap).and_then(|b| b.surface.as_mut()) {
+    if let Some(run) = batches
+        .last_mut()
+        .filter(|b| b.texture == Some(texture) && !b.wrap && b.always_on_top == always_on_top)
+        .and_then(|b| b.surface.as_mut())
+    {
         if run.root == root {
             run.meshes.push(mesh);
             return;
         }
     }
-    batches.push(GuiBatch { texture: Some(texture), surface: Some(SurfaceRun { root, place, meshes: vec![mesh] }), ..Default::default() });
+    batches.push(GuiBatch {
+        texture: Some(texture),
+        always_on_top,
+        surface: Some(SurfaceRun { root, place, meshes: vec![mesh] }),
+        ..Default::default()
+    });
 }
 
 /// The SurfaceGui meshes kept on the GPU (`SurfaceRun`): their vertices in
@@ -3947,5 +3969,61 @@ mod tests {
         for (x, level) in [(0.25, 129.5), (2.0, 245.2), (4.0, 253.4)] {
             assert!((curve(x) * 255.0 - level).abs() < 0.05, "{x}: {}", curve(x) * 255.0);
         }
+    }
+
+    #[test]
+    fn reproject_batches_billboard_ignores_asymmetric_frustum_shift() {
+        use super::{reproject_batches, GuiBatch, GuiVertex};
+        let near = 0.1_f32;
+        // Symmetric source projection (tan_half = 1.0, so fx = fy = 1.0).
+        let src_proj = glam::Mat4::from_cols_array(&[
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, -1.0,
+            0.0, 0.0, near, 0.0,
+        ]);
+        // Asymmetric stereo eye with same total FOV width (r - l = 2.0 => fx = 1.0)
+        // but off-center frustum shift (r + l) / (r - l) = 0.8.
+        let (l, r, d, u) = (-0.2_f32, 1.8_f32, -1.0_f32, 1.0_f32);
+        let eye_proj = glam::Mat4::from_cols_array(&[
+            2.0 / (r - l), 0.0, 0.0, 0.0,
+            0.0, 2.0 / (u - d), 0.0, 0.0,
+            (r + l) / (r - l), (u + d) / (u - d), 0.0, -1.0,
+            0.0, 0.0, near, 0.0,
+        ]);
+        let anchor = [0.0, 0.0, -10.0];
+        let mut batch = GuiBatch::default();
+        batch.always_on_top = true;
+        batch.billboard_anchor = Some(anchor);
+        batch.vertices.push(GuiVertex {
+            ndc: [0.25, 0.1],
+            depth: 1.0,
+            uv: [0.0, 0.0],
+            color: [255; 4],
+            world: anchor,
+            dist: 10.0,
+            normal: [0.0, 0.0, 1.0],
+            look: [0.0, 1.0],
+        });
+        batch.vertices.push(GuiVertex {
+            ndc: [-0.25, 0.1],
+            depth: 1.0,
+            uv: [1.0, 0.0],
+            color: [255; 4],
+            world: anchor,
+            dist: 10.0,
+            normal: [0.0, 0.0, 1.0],
+            look: [0.0, 1.0],
+        });
+        let out = reproject_batches(
+            &[batch],
+            src_proj,
+            glam::Vec3::ZERO,
+            eye_proj,
+            glam::Vec2::new(eye_proj.x_axis.x, eye_proj.y_axis.y),
+            glam::Vec3::ZERO,
+        );
+        let width = (out[0].vertices[0].ndc[0] - out[0].vertices[1].ndc[0]).abs();
+        assert!((width - 0.5).abs() < 1e-5, "asymmetric frustum shift distorted width: {width}");
     }
 }

@@ -105,9 +105,17 @@ fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
         };
         found.push((crate::live_sync::path(doc, r), note.to_string()));
     }
+    found.extend(unsent_scripts(doc, live).into_iter().map(|path| (path, "script edits not sent yet".into())));
     found.sort();
     out.extend(found.into_iter().map(|(path, note)| format!("{path}: {note}")));
     out
+}
+
+/// The scripts with typed text that never left for the server. One only waiting for its answer
+/// (every edit, for a round trip) is not listed.
+pub(super) fn unsent_scripts(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
+    let unsent = live.live_scripting.unsent_scripts();
+    unsent.into_iter().filter(|r| doc.dom.get_by_ref(*r).is_some()).map(|r| crate::live_sync::path(doc, r)).collect()
 }
 
 /// The decision, from what is known (kept apart for the tests).
@@ -202,6 +210,9 @@ impl crate::app::Editor {
             .as_ref()
             .filter(|r| r.doc_id == doc.id)
         {
+            if rec.ready_after_play {
+                return Some(Indicator::Paused { pending: 0, read_only: rec.read_only });
+            }
             return Some(Indicator::Reconnecting {
                 attempt: rec.attempt,
                 max_attempts: MAX_AUTO_RECONNECT_ATTEMPTS,
@@ -238,8 +249,8 @@ impl crate::app::Editor {
     /// disconnected, or reconnected) is visible for the active document.
     pub(crate) fn live_banner_visible(&self) -> bool {
         let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
-        if self.cloud.live_reconnect.as_ref().is_some_and(|r| r.doc_id == doc.id) {
-            return true;
+        if let Some(rec) = self.cloud.live_reconnect.as_ref().filter(|r| r.doc_id == doc.id) {
+            return !rec.ready_after_play;
         }
         if self.cloud.live.is_none()
             && !self.cloud.live_banner_dismissed
@@ -290,6 +301,9 @@ impl crate::app::Editor {
             .as_ref()
             .filter(|r| r.doc_id == doc_id)
         {
+            if rec.ready_after_play {
+                return;
+            }
             let reason = self
                 .cloud
                 .ended_live
@@ -567,8 +581,7 @@ impl crate::app::Editor {
             ctx.request_repaint();
         }
         if cancel_reconnect {
-            self.cloud.live = None;
-            self.cloud.live_reconnect = None;
+            self.cloud.drop_live();
             self.cloud.live_banner_dismissed = false;
             self.info("Cancelled Team Create auto-reconnect");
         }

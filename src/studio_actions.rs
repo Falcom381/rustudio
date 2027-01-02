@@ -203,6 +203,7 @@ impl Editor {
             "experience_settings" | "account" | "add_account" => (true, None),
             a if a.starts_with("experience_settings:") => (true, None),
             "live_collaborators" | "invite_collaborators" => (true,None),
+            "team_chat" => (true, Some(self.team_chat.open)),
             "avatar_settings" => (true, Some(self.avatar_settings_open || self.ui.panels_open.contains("Avatar Settings"))),
             "terrain_editor" => {
                 if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::TerrainEditor) {
@@ -291,10 +292,11 @@ impl Editor {
                 },
                 None,
             ),
-            "cut" | "copy" => (sel || self.has_active_edit_script(), None),
-            "duplicate" | "delete" => (sel, None),
+            "cut" | "copy" => (sel || self.has_active_edit_script() || self.terrain_region_owns_edit(), None),
+            "duplicate" | "delete" => (sel || self.terrain_region_owns_edit(), None),
             "paste" => (
                 self.has_paste_data()
+                    || (self.terrain_region_owns_edit() && self.terrain_ed.has_clipboard())
                     || (self.has_active_edit_script()
                         && crate::script_editor::can_paste_text_clipboard()),
                 None,
@@ -608,6 +610,7 @@ impl Editor {
     fn ui_action_here(&mut self, ctx: &egui::Context, a: &str) {
         match a {
             "live_collaborators" | "invite_collaborators" => self.cloud.live_collaborators_open=true,
+            "team_chat" => self.team_chat.open = !self.team_chat.open,
             "new" => self.request(PendingAction::New),
             "close_place" => self.request(PendingAction::Close),
             "open" => self.request(PendingAction::Open(None)),
@@ -1523,8 +1526,21 @@ impl Editor {
         self.plugin_store.ui.publish = Some(crate::plugin_store::ui::PublishDialog { name, description: String::new(), creator, overwrite: String::new(), rbxm, error: None });
     }
 
-    /// Starts the selected kind of test session (Studio's Play button).
+    /// The person's press of Play (Studio's Play button), which ends what a
+    /// program's calls switched off (rustudio-core's speech.rs).
     pub fn start_run(&mut self, t: RunType) {
+        if self.game.play.is_none()
+            && !self.game.is_play_starting()
+            && self.mcp.idle()
+            && self.assistant.idle()
+        {
+            rustudio_core::speech::person_plays();
+        }
+        self.start_session(t);
+    }
+
+    /// Starts the selected kind of test session.
+    pub(crate) fn start_session(&mut self, t: RunType) {
         use rustudio_engine::runtime::RunMode;
         if self.game.play.is_some() || !t.available() {
             return;
@@ -2178,11 +2194,16 @@ impl Editor {
                                 ui.label(RichText::new("Credits").small().strong().color(theme::text_dim()));
                                 ui.vertical(|ui| {
                                     ui.label(RichText::new("Third-party notices & licenses in CREDITS.md").small().color(theme::text()));
-                                    ui.collapsing("Font licenses", |ui| {
-                                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                                            ui.label(rustudio_engine::fallback::FONT_NOTICES);
+                                    for (title, notices) in [
+                                        ("Font licenses", rustudio_engine::fallback::FONT_NOTICES),
+                                        ("Collision licenses", rustudio_physics::COLLISION_NOTICES),
+                                    ] {
+                                        ui.collapsing(title, |ui| {
+                                            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                                                ui.label(notices);
+                                            });
                                         });
-                                    });
+                                    }
                                 });
                                 ui.end_row();
                             });

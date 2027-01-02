@@ -1,11 +1,16 @@
 //! Local OpenXR tracking poses, expressed in Roblox studs in tracking space (0.3 metres per stud).
 use rustudio_core::math::Xform;
 use glam::{Mat3, Vec3};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 #[derive(Clone, Copy)]
 struct Tracking { poses: [Option<Xform>; 3], aims: [Option<Xform>; 2], origin: Xform, controls: Controls }
 static TRACKING: Mutex<Option<Tracking>> = Mutex::new(None);
 static DEVICE_NAME: Mutex<String> = Mutex::new(String::new());
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static EVER_ENABLED: AtomicBool = AtomicBool::new(false);
 const ID: Xform = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
 /// Gamepad-compatible controller state. Button bits follow the player gamepad
 /// mapping, with the two sticks expressed in the usual [-1, 1] range.
@@ -17,6 +22,9 @@ pub fn publish_controls(controls: Controls) {
     }
 }
 pub fn controls() -> Option<Controls> {
+    if !ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
     TRACKING.lock().unwrap_or_else(|e| e.into_inner()).map(|s| s.controls)
 }
 /// Publish head, left hand and right hand in that order. Positions are in studs.
@@ -26,6 +34,8 @@ pub fn publish(poses: [Option<Xform>; 3]) {
     let controls = state.map_or(Controls::default(), |s| s.controls);
     let aims = state.map_or([None; 2], |s| s.aims);
     *state = Some(Tracking { poses, aims, origin, controls });
+    EVER_ENABLED.store(true, Ordering::Release);
+    ENABLED.store(true, Ordering::Release);
 }
 pub fn publish_aims(aims: [Option<Xform>; 2]) {
     if let Some(s) = TRACKING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { s.aims = aims; }
@@ -42,8 +52,10 @@ pub fn device_name() -> String { DEVICE_NAME.lock().unwrap_or_else(|e| e.into_in
 pub fn clear() {
     *TRACKING.lock().unwrap_or_else(|e| e.into_inner()) = None;
     DEVICE_NAME.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ENABLED.store(false, Ordering::Release);
 }
-pub fn enabled() -> bool { TRACKING.lock().unwrap_or_else(|e| e.into_inner()).is_some() }
+pub fn enabled() -> bool { ENABLED.load(Ordering::Acquire) }
+pub fn ever_enabled() -> bool { EVER_ENABLED.load(Ordering::Acquire) }
 fn index(name: &str) -> Option<usize> {
     match name { "Head" => Some(0), "LeftHand" => Some(1), "RightHand" => Some(2), _ => None }
 }
@@ -67,10 +79,14 @@ pub fn recenter() {
     }
 }
 #[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn tracking_and_recenter() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear();
         publish([Some(Xform { pos: Vec3::new(1.0, 2.0, 3.0), rot: Mat3::IDENTITY }), None, None]);
         assert_eq!(pose("Head").unwrap().pos, Vec3::new(1.0, 2.0, 3.0));
