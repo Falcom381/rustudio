@@ -102,6 +102,28 @@ impl WorldMouseButtons {
     }
 }
 
+/// The single game view when it was last drawn, for reading the mouse over it
+/// before the next draw.
+pub(crate) struct GameView {
+    pub id: egui::Id,
+    pub rect: Rect,
+    /// The window's rect, the client shown and the modifier keys held then.
+    pub window: Rect,
+    pub client: usize,
+    pub modifiers: egui::Modifiers,
+}
+
+/// The clicks and button changes `world_mouse_input` found, in the form
+/// `PlayInput` and `uis_mouse` store them.
+#[derive(Default)]
+pub(crate) struct WorldMouseInput {
+    clicks: Vec<(Ref, Vec3, u8)>,
+    ray_clicks: Vec<(Pointer, u8)>,
+    detector_buttons: Vec<(Pointer, u8, bool)>,
+    buttons: Vec<(u8, bool)>,
+    uis: Vec<(u8, bool, bool)>,
+}
+
 struct Equipped {
     tool: Ref,
     /// Each tool part relative to the handle.
@@ -282,7 +304,7 @@ pub struct Flash {
 pub struct GameState {
     pub input: PlayInput,
     // Viewport-side capture, retained between frames (not sent to the worker).
-    world_mouse: WorldMouseButtons,
+    pub(crate) world_mouse: WorldMouseButtons,
     /// Last unprocessed finger position in GUI points, retained between
     /// samples so the compatibility pointer can't pull it back to a button.
     pub(crate) world_touch: Option<egui::Pos2>,
@@ -4885,6 +4907,118 @@ impl Game {
 
     // ------------------------------------------------------- viewport side
 
+    /// The game's mouse at `p` in the single view `rect`, without looking up
+    /// what it hits.
+    pub(crate) fn view_pointer(&self, rect: Rect, p: egui::Pos2, side: Side) -> Pointer {
+        let ray = self.cam.ray(rect, p);
+        Pointer {
+            origin: ray.origin,
+            dir: ray.dir,
+            hit: None,
+            click: None,
+            xy: self.view_xy(p),
+            view: self.script_view_size(),
+            side,
+        }
+    }
+
+    /// This frame's clicks and button changes over the single view. Call it only
+    /// once a frame, because it updates `world_mouse`.
+    pub(crate) fn world_mouse_input(
+        &mut self,
+        ctx: &egui::Context,
+        resp: &egui::Response,
+        rect: Rect,
+        pointer: Option<Pointer>,
+        over_gui: bool,
+    ) -> WorldMouseInput {
+        let threaded = self.play_thread.is_some();
+        let studio = self.studio_tool_active(None);
+        let allow_mouse = !self.touch_mode() || rustudio_engine::mouse_lock::virtual_mouse_active();
+        let lock_center = self.lock_center_held();
+        let grabbed_here = self.game_grab.is_some();
+        let WorldMouseInput { mut clicks, mut ray_clicks, mut detector_buttons, mut buttons, mut uis } = WorldMouseInput::default();
+        // A mouse standing in for a finger taps: dragging it turns the camera
+        // along with the part under it, which is no click.
+        if !allow_mouse && !studio && resp.clicked_by(egui::PointerButton::Primary) {
+            if let Some(p) = pointer.filter(|_| !over_gui) {
+                if threaded {
+                    ray_clicks.push((p, 1));
+                } else if let Some((r, at)) = p.click {
+                    clicks.push((r, at, 1));
+                }
+            }
+        }
+        let mut detector_at: Vec<(egui::Pos2, u8, bool)> = Vec::new();
+        if let Some(capture) = self.play.as_mut().map(|s| &mut s.game.world_mouse) {
+            ctx.input(|i| {
+                for e in &i.events {
+                    if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
+                        let b = match button {
+                            egui::PointerButton::Primary => 1,
+                            egui::PointerButton::Secondary => 2,
+                            _ => continue,
+                        };
+                        let was_held = capture.is_held(b);
+                        // (the tool's press; a press the game has still ends)
+                        if studio && b == 1 && (*pressed || !was_held) {
+                            continue;
+                        }
+                        let in_view = grabbed_here || (rect.contains(*pos) && resp.hovered());
+                        if resp.hovered() || grabbed_here || (!*pressed && was_held) {
+                            // A release closing a world press is delivered to UIS as well.
+                            uis.push((b, *pressed, over_gui || !in_view));
+                        }
+                        if capture.event(b, *pressed, in_view && !over_gui && i.focused && (allow_mouse || b == 1)) {
+                            buttons.push((b, *pressed));
+                            if allow_mouse && in_view && !over_gui {
+                                detector_at.push((*pos, b, *pressed));
+                            }
+                        }
+                    }
+                }
+                // A window/browser can lose focus without delivering PointerButton Up.
+                // Reconcile against egui's physical state, without inventing a new press.
+                for (button, b) in [(egui::PointerButton::Primary, 1), (egui::PointerButton::Secondary, 2)] {
+                    if (!i.focused || !i.pointer.button_down(button) || (!allow_mouse && b == 2))
+                        && capture.event(b, false, false)
+                    {
+                        buttons.push((b, false));
+                        uis.push((b, false, true));
+                    }
+                }
+            });
+        }
+        detector_buttons.reserve(detector_at.len());
+        for (pos, b, pressed) in detector_at {
+            let at = if lock_center { rect.center() } else { pos };
+            let ray = self.cam.ray(rect, at);
+            let mut p = Pointer {
+                origin: ray.origin,
+                dir: ray.dir,
+                hit: None,
+                click: None,
+                xy: self.view_xy(at),
+                view: self.script_view_size(),
+                side: Side::Client,
+            };
+            if !threaded {
+                p = self.resolve_play_pointer(p);
+            }
+            detector_buttons.push((p, b, pressed));
+        }
+        WorldMouseInput { clicks, ray_clicks, detector_buttons, buttons, uis }
+    }
+
+    pub(crate) fn queue_world_mouse(&mut self, input: WorldMouseInput) {
+        let Some(s) = self.play.as_mut() else { return };
+        s.game.input.clicks.extend(input.clicks);
+        s.game.input.ray_clicks.extend(input.ray_clicks);
+        s.game.input.detector_buttons.extend(input.detector_buttons);
+        s.game.input.buttons.extend(input.buttons);
+        s.game.uis_mouse.extend(input.uis);
+    }
+
     /// During Play with a character: collects mouse / key input for the game
     /// and draws the hotbar, chat and explosion flashes. Returns true when
     /// clicks belong to the game (no selecting).
@@ -4907,6 +5041,7 @@ impl Game {
             })
             .map(|p| p.showing)
         else {
+            self.game_view = None;
             if let Some(s) = self.play.as_mut() {
                 for b in [1, 2] {
                     if s.game.world_mouse.event(b, false, false) {
@@ -4918,9 +5053,15 @@ impl Game {
             return false;
         };
         let ctx = ui.ctx().clone();
+        self.game_view = Some(GameView {
+            id: resp.id,
+            rect,
+            window: ctx.content_rect(),
+            client: self.play.as_ref().map_or(0, |s| s.viewed_client),
+            modifiers: ctx.input(|i| i.modifiers),
+        });
         let touch_mode = self.touch_mode();
         let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
-        let allow_mouse = !touch_mode || vm_active;
         let native_touch = touch_mode
             && (self.multi_touch_active_frame || (self.native_touch_mode() && !vm_active));
         let vm_buttons = if native_touch && vm_active {
@@ -4963,18 +5104,7 @@ impl Game {
         let pos = touch_pos.map(|p| self.gui_pos_to_window(p)).or_else(|| {
             rustudio_engine::mouse_lock::game_pointer(self.lock_center_held(), rect, resp.hover_pos())
         });
-        let pointer = pos.map(|p| {
-            let ray = self.cam.ray(rect, p);
-            Pointer {
-                origin: ray.origin,
-                dir: ray.dir,
-                hit: None,
-                click: None,
-                xy: self.view_xy(p),
-                view: self.script_view_size(),
-                side,
-            }
-        });
+        let pointer = pos.map(|p| self.view_pointer(rect, p, side));
         let core_menu = rustudio_engine::gui::share().core_menu_open;
         let menu = self.show_core_gui && self.play.as_ref().is_some_and(|s| s.game.menu_open);
         let studio = self.studio_tool_active(None);
@@ -4989,19 +5119,6 @@ impl Game {
             pointer.map(|p| if over_gui { p } else { self.resolve_play_pointer(p) })
         };
         let mut touch_pointer_override = false;
-        let mut clicks = Vec::new();
-        let mut ray_clicks = Vec::new();
-        // A mouse standing in for a finger taps: dragging it turns the camera
-        // along with the part under it, which is no click.
-        if !native_touch && !allow_mouse && !studio && resp.clicked_by(egui::PointerButton::Primary) {
-            if let Some(p) = pointer.filter(|_| !over_gui) {
-                if threaded {
-                    ray_clicks.push((p, 1));
-                } else if let Some((r, at)) = p.click {
-                    clicks.push((r, at, 1));
-                }
-            }
-        }
         // Any key, click or mouse move is activity (Player.Idled).
         if ctx.input(|i| !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO) {
             if let Some(s) = self.play.as_mut() {
@@ -5009,53 +5126,17 @@ impl Game {
                 s.game.input_active = true;
             }
         }
-        let mut buttons = Vec::new();
-        // (where, button, pressed) of the ones ClickDetectors hear about.
+        let already_captured_buttons = self.pre_captured_buttons_frame == self.frame_no;
+        let WorldMouseInput { mut clicks, mut ray_clicks, mut detector_buttons, mut buttons, mut uis } =
+            if native_touch || already_captured_buttons {
+                WorldMouseInput::default()
+            } else {
+                self.world_mouse_input(&ctx, resp, rect, pointer, over_gui)
+            };
         let mut detector_at: Vec<(egui::Pos2, u8, bool)> = Vec::new();
-        let mut uis = Vec::new();
         let lock_center = self.lock_center_held();
         let grabbed_here = self.game_grab.is_some();
-        if !native_touch {
-            if let Some(capture) = self.play.as_mut().map(|s| &mut s.game.world_mouse) {
-                ctx.input(|i| {
-                    for e in &i.events {
-                        if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
-                            let b = match button {
-                                egui::PointerButton::Primary => 1,
-                                egui::PointerButton::Secondary => 2,
-                                _ => continue,
-                            };
-                            let was_held = capture.is_held(b);
-                            // (the tool's press; a press the game has still ends)
-                            if studio && b == 1 && (*pressed || !was_held) {
-                                continue;
-                            }
-                            let in_view = grabbed_here || (rect.contains(*pos) && resp.hovered());
-                            if resp.hovered() || grabbed_here || (!*pressed && was_held) {
-                                // A release closing a world press is delivered to UIS as well.
-                                uis.push((b, *pressed, over_gui || !in_view));
-                            }
-                            if capture.event(b, *pressed, in_view && !over_gui && i.focused && (allow_mouse || b == 1)) {
-                                buttons.push((b, *pressed));
-                                if allow_mouse && in_view && !over_gui {
-                                    detector_at.push((*pos, b, *pressed));
-                                }
-                            }
-                        }
-                    }
-                    // A window/browser can lose focus without delivering PointerButton Up.
-                    // Reconcile against egui's physical state, without inventing a new press.
-                    for (button, b) in [(egui::PointerButton::Primary, 1), (egui::PointerButton::Secondary, 2)] {
-                        if (!i.focused || !i.pointer.button_down(button) || (!allow_mouse && b == 2))
-                            && capture.event(b, false, false)
-                        {
-                            buttons.push((b, false));
-                            uis.push((b, false, true));
-                        }
-                    }
-                });
-            }
-        } else if vm_active {
+        if native_touch && vm_active {
             // Simultaneous direct touch (e.g. thumbstick) + unified virtual mouse:
             // route only genuine virtual-mouse button transitions so the finger's
             // synthetic pointer events never double-fire.
@@ -5091,7 +5172,7 @@ impl Game {
                 }
             }
         }
-        let mut detector_buttons = Vec::with_capacity(detector_at.len());
+        detector_buttons.reserve(detector_at.len());
         for (pos, b, pressed) in detector_at {
             let at = if lock_center { rect.center() } else { pos };
             let ray = self.cam.ray(rect, at);
@@ -5186,7 +5267,7 @@ impl Game {
             uis.retain(|(_, down, _)| !*down);
             for (_, _, processed) in &mut uis { *processed = true; }
             ctx.input(|i| {
-                for event in &i.events {
+                for event in i.events.iter().filter(|_| !already_captured_buttons) {
                     let egui::Event::PointerButton { button, pressed: false, .. } = event else { continue };
                     let b = match button {
                         egui::PointerButton::Primary => 1,
